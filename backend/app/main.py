@@ -1,6 +1,7 @@
 from typing import Literal
 
 import asyncio
+import logging
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -692,7 +693,11 @@ async def shutdown_event() -> None:
 
 @app.get("/health")
 async def health() -> dict[str, str]:
-    model_label = f"Groq · {settings.groq_model}" if settings.groq_enabled else settings.ollama_model
+    from app.llm.brain import model_for_tier, resolve_provider
+
+    provider = resolve_provider()
+    model = model_for_tier("chat", provider)
+    model_label = model if provider == "ollama" else f"{provider.capitalize()} · {model}"
     return {
         "status": "ok",
         "model": model_label,
@@ -2349,6 +2354,21 @@ async def chat(chat_request: ChatRequest, http_request: Request) -> ChatResponse
                 "content": build_exception_recovery_response(
                     str(safe_messages[-1]["content"]),
                     str(exc),
+                ),
+            },
+            "saved_memory": None,
+            "pending_action": None,
+        }
+    except Exception as exc:  # noqa: BLE001
+        # Une erreur imprevue ne doit jamais devenir un "Failed to fetch" cote navigateur
+        # (un 500 brut n'a pas les en-tetes CORS). On renvoie une vraie reponse lisible.
+        logging.getLogger("eva.chat").exception("Erreur imprevue dans /chat")
+        result = {
+            "message": {
+                "role": "assistant",
+                "content": build_exception_recovery_response(
+                    str(safe_messages[-1]["content"]),
+                    f"{type(exc).__name__}: {exc}",
                 ),
             },
             "saved_memory": None,

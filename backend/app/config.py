@@ -53,7 +53,8 @@ class Settings:
     ollama_temperature: float = _env_float("OLLAMA_TEMPERATURE", 0.7)
     # Cerveau configurable: auto | groq | ollama. 'auto' choisit Groq si une clé existe.
     eva_brain_provider: str = os.getenv("EVA_BRAIN_PROVIDER", "auto")
-    groq_api_key: str = os.getenv("GROQ_API_KEY", "")
+    # Accepte aussi GROK_API_KEY (faute de frappe frequente Groq/Grok).
+    groq_api_key: str = os.getenv("GROQ_API_KEY", os.getenv("GROK_API_KEY", ""))
     groq_base_url: str = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
     # llama-3.3-70b-versatile a ete deprecie sur le free tier Groq (17 juin 2026).
     # Defaut actuel: openai/gpt-oss-120b (fort en raisonnement agentique, JSON mode supporte).
@@ -251,9 +252,6 @@ class Settings:
     eva_telegram_enabled: bool = _env_bool("EVA_TELEGRAM_ENABLED", False)
     eva_telegram_bot_token: str = os.getenv("EVA_TELEGRAM_BOT_TOKEN", "")
     eva_telegram_allowed_chat_id: str = os.getenv("EVA_TELEGRAM_ALLOWED_CHAT_ID", "")
-    groq_api_key: str = os.getenv("GROQ_API_KEY", os.getenv("GROK_API_KEY", ""))
-    groq_model: str = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
-    groq_timeout_seconds: float = _env_float("GROQ_TIMEOUT_SECONDS", 30.0)
 
     @property
     def groq_enabled(self) -> bool:

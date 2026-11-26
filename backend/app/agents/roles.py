@@ -216,7 +216,11 @@ def list_roles(message: str = "", mode: str = "chat") -> dict[str, Any]:
     selected_keys = {role.key for role, _ in selected}
     scores = {role.key: score for role, score in score_roles(message, mode)}
     stats = get_role_stats()
-    active_model = f"Groq · {settings.groq_model}" if settings.groq_enabled else settings.ollama_model
+    from app.llm.brain import model_for_tier, resolve_provider
+
+    provider = resolve_provider()
+    model = model_for_tier("chat", provider)
+    active_model = model if provider == "ollama" else f"{provider.capitalize()} · {model}"
     return {
         "active_model": active_model,
         "orchestrator": role_to_dict(selected[0][0], selected[0][1], True, stats),

@@ -82,6 +82,12 @@ def test_candidate_models_starts_with_requested_then_fallbacks() -> None:
     assert len(candidates) == len(set(candidates))
 
 
+def test_deprecated_model_in_env_is_ignored(monkeypatch) -> None:
+    _fake_settings(monkeypatch, groq_model="llama-3.3-70b-versatile")
+    assert brain.model_for_tier("chat", "groq") == brain.PROVIDER_FALLBACK_MODELS["groq"][0]
+    assert "llama-3.3-70b-versatile" not in brain._candidate_models("groq", "llama-3.3-70b-versatile")
+
+
 def test_model_for_tier_ollama(monkeypatch) -> None:
     _fake_settings(
         monkeypatch,

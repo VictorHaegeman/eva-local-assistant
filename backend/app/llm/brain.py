@@ -52,6 +52,17 @@ PROVIDER_FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Modeles retires: ignores meme s'ils sont forces dans .env (evite un echec garanti).
+DEPRECATED_MODELS: frozenset[str] = frozenset(
+    {
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+    }
+)
+
+
 def _provider_config(provider: str) -> tuple[str, str]:
     """Retourne (api_key, base_url) pour un fournisseur cloud."""
     if provider == "groq":
@@ -91,7 +102,7 @@ def model_for_tier(tier: Tier, provider: str) -> str:
         return settings.ollama_reasoning_model if tier == "reasoning" else settings.ollama_model
     attr = f"{provider}_reasoning_model" if tier == "reasoning" else f"{provider}_model"
     configured = str(getattr(settings, attr, "") or "").strip()
-    if configured:
+    if configured and configured not in DEPRECATED_MODELS:
         return configured
     fallbacks = PROVIDER_FALLBACK_MODELS.get(provider, ())
     return fallbacks[0] if fallbacks else ""
@@ -99,7 +110,7 @@ def model_for_tier(tier: Tier, provider: str) -> str:
 
 def _candidate_models(provider: str, model: str) -> list[str]:
     """Modèle demandé d'abord, puis les autres modèles connus (auto-réparation)."""
-    candidates = [model] if model else []
+    candidates = [model] if model and model not in DEPRECATED_MODELS else []
     for fallback in PROVIDER_FALLBACK_MODELS.get(provider, ()):
         if fallback not in candidates:
             candidates.append(fallback)

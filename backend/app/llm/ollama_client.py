@@ -18,7 +18,6 @@ from app.memory.operating_rules_store import build_operating_rules_prompt_contex
 from app.memory.profile_store import ProfileStoreError, build_profile_prompt_context
 from app.prompts.system_prompt import EVA_SYSTEM_PROMPT
 from app.skills.registry import build_skills_prompt_context
-from app.llm.groq_client import GroqClientError, ask_groq, ask_groq_json
 
 
 class OllamaClientError(Exception):
@@ -103,23 +102,12 @@ async def ask_ollama(
     except (ProfileStoreError, MemoryStoreError, ObsidianMemoryError) as exc:
         raise OllamaClientError(str(exc)) from exc
 
-    if settings.groq_enabled:
-        try:
-            return await ask_groq(messages, system_prompt)
-        except GroqClientError:
-            pass
-
-    payload = {
-        "model": settings.ollama_model,
-        "stream": False,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            *messages,
-        ],
-        "options": {
-            "temperature": settings.ollama_temperature,
-        },
-    }
+    # Un seul cerveau: brain_chat choisit Groq/OpenRouter/Gemini/Ollama et change
+    # tout seul de modele si l'un est retire (auto-reparation).
+    full_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        *messages,
+    ]
 
     try:
         return await brain_chat(
@@ -139,29 +127,10 @@ async def ask_ollama_json(
     timeout_seconds: float | None = None,
     temperature: float = 0.1,
 ) -> dict[str, Any]:
-    if settings.groq_enabled:
-        try:
-            return await ask_groq_json(
-                system_prompt,
-                user_prompt,
-                timeout_seconds=timeout_seconds,
-                temperature=temperature,
-            )
-        except GroqClientError:
-            pass
-
-    payload = {
-        "model": model or settings.ollama_reasoning_model,
-        "stream": False,
-        "format": "json",
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "options": {
-            "temperature": temperature,
-        },
-    }
+    full_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
 
     try:
         content = await brain_chat(
