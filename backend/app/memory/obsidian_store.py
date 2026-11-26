@@ -4,6 +4,7 @@ import re
 import time
 import hashlib
 import subprocess
+import unicodedata
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1459,63 +1460,84 @@ def build_obsidian_prompt_context(query: str, max_chars: int = 6500) -> str:
     if not settings.eva_obsidian_memory_enabled:
         return "Contexte Obsidian: desactive."
 
+    from app.memory.vault_search import build_vault_map, search_vault
+
     vault = ensure_obsidian_vault()
-    note_paths = [
-        vault / "10 - Profile" / "Victor.md",
-        vault / "11 - Preferences" / "Creative Taste.md",
-        vault / "11 - Preferences" / "Working Preferences.md",
-        vault / "12 - Creation" / "Creation DNA.md",
-        vault / "50 - Operating Rules" / "Eva Operating Rules.md",
-    ]
-
-    if _query_has_any(query, ("dreamlense", "linkedin", "post", "contenu", "prospect")):
-        note_paths.extend(
-            [
-                vault / "30 - Projects" / "DreamLense.md",
-                vault / "60 - Content" / "DreamLense Content Angles.md",
-                vault / "60 - Content" / "LinkedIn Ideas.md",
-                vault / "70 - Templates" / "LinkedIn Post.md",
-            ]
-        )
-
-    if _query_has_any(query, ("projet", "repo", "github", "cursor", "codex", "code", "f1")):
-        note_paths.extend(
-            [
-                vault / "30 - Projects" / "Projects.md",
-                vault / "70 - Templates" / "Project Brief.md",
-                vault / "70 - Templates" / "Cursor Prompt.md",
-            ]
-        )
-
-    if _query_has_any(query, ("mail", "email", "gmail", "reponse", "relance")):
-        note_paths.append(vault / "70 - Templates" / "Email Reply.md")
-
-    if _query_has_any(query, ("brief", "news", "actu", "veille", "rss")):
-        note_paths.append(vault / "70 - Templates" / "Morning Brief.md")
-
-    if _query_has_any(query, ("frontend", "design", "interface", "ui", "site", "app")):
-        note_paths.append(vault / "70 - Templates" / "Frontend Brief.md")
-
-    seen: set[Path] = set()
     sections = [
-        "Contexte Obsidian local de Victor.",
-        "Ces notes sont locales et editables dans Obsidian. Utilise-les pour mieux creer, rediger et decider. N'invente pas au-dela des notes.",
+        "Vault Obsidian de Victor (son deuxieme cerveau, editable par lui).",
+        "Appuie-toi sur ces notes quand elles repondent a la demande, et cite la note "
+        "utilisee (ex: d'apres ta note X). N'invente rien au-dela des notes.",
     ]
-    for note_path in note_paths:
-        resolved = note_path.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        excerpt = _read_note_excerpt(note_path)
+
+    def fits(block: str) -> bool:
+        return sum(len(section) + 1 for section in sections) + len(block) <= max_chars
+
+    # 1) Socle identite: qui est Victor et comment il veut qu'on travaille (court).
+    core_paths = [
+        vault / "10 - Profile" / "Victor.md",
+        vault / "11 - Preferences" / "Working Preferences.md",
+    ]
+    core_relative = set()
+    for note_path in core_paths:
+        excerpt = _read_note_excerpt(note_path, max_chars=650)
         if not excerpt:
             continue
         relative = note_path.relative_to(vault).as_posix()
-        block = f"\n---\nNote: {relative}\n{excerpt}"
-        if sum(len(section) for section in sections) + len(block) > max_chars:
+        core_relative.add(relative)
+        block = f"\n--- Note: {relative}\n{excerpt}"
+        if fits(block):
+            sections.append(block)
+
+    # 2) Notes pertinentes pour CETTE demande, cherchees dans tout le vault.
+    try:
+        hits = search_vault(vault, query, limit=8)
+    except OSError:
+        hits = []
+    shown = 0
+    for hit in hits:
+        if hit.path in core_relative:
+            continue
+        where = f"{hit.path} > {hit.heading}" if hit.heading else hit.path
+        block = f"\n--- Note pertinente: {where}\n{hit.text.strip()}"
+        if not fits(block):
             break
         sections.append(block)
+        shown += 1
+    if not shown:
+        sections.append("\n(Aucune note du vault ne correspond directement a cette demande.)")
+
+    # 3) Modeles de redaction, seulement quand la demande en a besoin (mots entiers).
+    templates = []
+    if _query_has_word(query, ("mail", "email", "mails", "emails", "gmail", "relance")):
+        templates.append(vault / "70 - Templates" / "Email Reply.md")
+    if _query_has_word(query, ("linkedin", "post", "posts")):
+        templates.append(vault / "70 - Templates" / "LinkedIn Post.md")
+    for note_path in templates:
+        excerpt = _read_note_excerpt(note_path, max_chars=700)
+        if excerpt:
+            block = f"\n--- Modele: {note_path.relative_to(vault).as_posix()}\n{excerpt}"
+            if fits(block):
+                sections.append(block)
+
+    # 4) Carte du vault: ce qui existe, pour pouvoir y faire reference.
+    vault_map = build_vault_map(vault, max_chars=1200)
+    if vault_map:
+        block = f"\n--- Carte du vault (notes existantes):\n{vault_map}"
+        if fits(block):
+            sections.append(block)
 
     return "\n".join(sections)
+
+
+def _query_has_word(query: str, words: tuple[str, ...]) -> bool:
+    """Comme _query_has_any mais sur des mots entiers ('ui' ne matche plus 'aujourd'hui')."""
+    normalized = "".join(
+        char
+        for char in unicodedata.normalize("NFKD", query.lower())
+        if not unicodedata.combining(char)
+    )
+    tokens = set(re.findall(r"[a-z0-9]+", normalized))
+    return any(word in tokens for word in words)
 
 
 # --- Board of Directors (CEO / CTO / CFO) ---------------------------------

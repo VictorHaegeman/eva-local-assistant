@@ -5,7 +5,7 @@ from typing import Any
 from app.actions.action_detector import create_pending_action_from_message
 from app.actions.action_store import ActionStoreError, action_to_dict, list_actions
 from app.actions.executor import ActionExecutionError, execute_action
-from app.board.boardroom import board_enabled, run_board_deliberation
+from app.board.boardroom import board_enabled, run_board_deliberation, should_convene_board
 from app.briefs.smart_brief import SmartBriefError, generate_smart_brief_payload
 from app.browser_extension.bridge import (
     BrowserExtensionError,
@@ -479,12 +479,18 @@ async def process_chat_messages(
     user_intent = understanding.intent
     action_plan = understanding.action_plan
     intent_context = format_intent_context(user_intent)
-    context_blocks: list[str] = [
+    # Jargon interne de routage: utile au debug, mais il noyait le modele dans du bruit.
+    # Il n'est plus injecte dans la reponse finale; seuls les vrais contenus le sont
+    # (resultats d'outils, fichiers, web, projet, ecran, deliberation du board).
+    internal_routing_blocks: list[str] = [
         format_cognitive_context(cognitive_context),
         format_understanding_context(understanding),
         format_action_plan_context(action_plan),
         build_ml_adaptation_context(latest_user_message, understanding),
     ]
+    context_blocks: list[str] = []
+    if settings.eva_debug_routing_context:
+        context_blocks.extend(internal_routing_blocks)
 
     if understanding.clarification_question and understanding.safety_level in {"external_draft", "critical"}:
         return {
@@ -1160,7 +1166,7 @@ async def process_chat_messages(
         raise ChatServiceError(str(exc)) from exc
 
     board_deliberation = None
-    if board_enabled():
+    if board_enabled() and should_convene_board(latest_user_message):
         try:
             board_deliberation = await run_board_deliberation(
                 latest_user_message,
@@ -1194,20 +1200,27 @@ async def process_chat_messages(
     except OllamaClientError as exc:
         raise ChatServiceError(str(exc)) from exc
 
+    if board_deliberation and board_deliberation.confirmation_note:
+        answer = f"{board_deliberation.confirmation_note}\n\n{answer}"
+
     route_name = str(understanding.action_plan.route)
     try:
         cards = build_cards(answer, route_name)
     except Exception:
         cards = []
 
+    cognitive_trace = (
+        build_reasoning_trace(understanding) if settings.eva_reasoning_force_structured_trace else None
+    )
+    if board_deliberation and board_deliberation.trace:
+        cognitive_trace = board_deliberation.trace
+
     return {
         "message": {
             "role": "assistant",
             "content": answer,
             "cards": cards or None,
-            "cognitive_trace": build_reasoning_trace(understanding)
-            if settings.eva_reasoning_force_structured_trace
-            else None,
+            "cognitive_trace": cognitive_trace,
         },
         "saved_memory": saved_memory,
         "pending_action": None,

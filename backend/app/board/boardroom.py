@@ -1,20 +1,71 @@
-"""Boardroom — orchestration CEO -> CTO -> CFO -> décision.
+"""Boardroom — orchestration CEO -> CTO -> CFO -> COO -> décision.
 
-Chaque demande de réflexion passe par les officiers concernés. Le board produit une
-délibération (contexte pour la réponse finale), une note de confirmation si le CFO
-l'exige, et une trace affichable. Les décisions sont journalisées dans Obsidian.
+Les quatre officiers délibèrent dans UN SEUL appel au cerveau (chacun remplit sa
+section du JSON). Avant, c'était 4 appels successifs: sur le free tier Groq
+(8000 tokens/minute par modèle) ça épuisait le quota et dégradait les réponses.
+
+Le board n'est convoqué que pour les vraies tâches (préparer, envoyer, organiser...),
+pas pour les questions simples. Il produit une délibération (contexte pour la réponse
+finale), une note de confirmation si le CFO l'exige, et une trace affichable.
+Les décisions sont journalisées dans Obsidian.
 """
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.board.ceo import CeoBrief, deliberate_ceo
-from app.board.cfo import CfoVerdict, deliberate_cfo
-from app.board.coo import CooPlan, deliberate_coo
-from app.board.cto import CtoPlan, deliberate_cto
+from app.board.ceo import CeoBrief, ceo_from_payload
+from app.board.cfo import CfoVerdict, cfo_from_payload
+from app.board.coo import CooPlan, coo_from_payload
+from app.board.cto import CtoPlan, cto_from_payload
 from app.config import settings
 from app.llm.brain import resolve_provider
-from app.memory.obsidian_store import append_board_decision
+from app.llm.ollama_client import OllamaClientError, ask_ollama_json
+from app.memory.obsidian_store import (
+    ObsidianMemoryError,
+    append_board_decision,
+    build_board_officer_context,
+)
+
+
+BOARD_SYSTEM_PROMPT = (
+    "Tu es le conseil interne d'Eva, l'assistante de Victor. Quatre officiers deliberent "
+    "ensemble, chacun dans sa section, avec un role precis:\n"
+    "- CEO: clarifie l'objectif reel, juge la complexite, decide qui doit intervenir.\n"
+    "- CTO: decide COMMENT faire avec les outils locaux d'Eva (Brave, Gmail, ecran, "
+    "Spotify, projets/Cursor, recherche web, fichiers autorises), en petites etapes verifiables.\n"
+    "- CFO: evalue cout (temps, argent, tokens), risque et irreversibilite; garde-fou avant "
+    "toute action critique (envoyer, publier, supprimer, push, depenser, compte externe).\n"
+    "- COO: transforme la decision en UNE prochaine action concrete; n'execute que si le CFO dit go.\n"
+    "Reponds UNIQUEMENT en JSON avec ces cles:\n"
+    '{"ceo": {"objective": str, "complexity": "trivial|standard|complexe", '
+    '"needs_cto": bool, "needs_cfo": bool, "needs_coo": bool, "rationale": str},\n'
+    ' "cto": {"approach": str, "steps": [str], "tools": [str], "feasible": bool, '
+    '"technical_risk": "faible|moyen|eleve", "blocker": str},\n'
+    ' "cfo": {"verdict": "go|prudence|bloquer", "risk_level": "faible|moyen|eleve", '
+    '"reversible": bool, "requires_confirmation": bool, "cost": str, "reason": str},\n'
+    ' "coo": {"next_action": str, "sequence": [str], "execute_now": bool, "owner": str, '
+    '"follow_up": str}}\n'
+    "needs_cfo doit etre true des qu'une action peut envoyer, publier, supprimer, depenser "
+    "ou toucher un compte externe. Sois concis: 1 phrase par champ texte."
+)
+
+# Verbes d'action: une demande qui en contient un est une tache -> board utile.
+ACTION_VERBS = frozenset(
+    """
+    fais faire cree creer envoie envoyer prepare preparer organise organiser planifie
+    planifier lance lancer ouvre ouvrir publie publier supprime supprimer ecris ecrire
+    redige rediger reponds repondre analyse analyser construis construire code coder
+    installe installer achete acheter deploie deployer automatise automatiser reserve
+    reserver contacte contacter relance relancer range ranger trie trier optimise optimiser
+    ameliore ameliorer modifie modifier configure configurer mets mettre ajoute ajouter
+    gere gerer programme programmer migre migrer investis investir vends vendre paie payer
+    commande commander genere generer resume resumer compare comparer transforme transformer
+    corrige corriger developpe developper rends rendre trouve trouver
+    """.split()
+)
+BOARD_MIN_WORDS_FOR_LONG_REQUEST = 30
 
 
 @dataclass
@@ -41,6 +92,21 @@ def board_enabled() -> bool:
         return False
     # auto: actif seulement si le cerveau effectif est un cloud rapide (pas Ollama 8B).
     return resolve_provider() != "ollama"
+
+
+def should_convene_board(message: str) -> bool:
+    """Le board ne sert que pour les vraies taches, pas pour les questions simples."""
+    normalized = "".join(
+        char
+        for char in unicodedata.normalize("NFKD", (message or "").lower())
+        if not unicodedata.combining(char)
+    )
+    words = re.findall(r"[a-z0-9]+", normalized)
+    if not words:
+        return False
+    if any(word in ACTION_VERBS for word in words):
+        return True
+    return len(words) >= BOARD_MIN_WORDS_FOR_LONG_REQUEST
 
 
 _RISK_STATUS = {"faible": "done", "moyen": "partial", "eleve": "blocked"}
@@ -148,12 +214,46 @@ def _officers_summary(
     return ", ".join(parts)
 
 
+def _officers_charters(message: str) -> str:
+    """Tranche Obsidian de chaque officier (compacte), lue avant de deliberer."""
+    blocks = []
+    for officer in ("ceo", "cto", "cfo", "coo"):
+        try:
+            context = build_board_officer_context(officer, message, max_chars=450)
+        except ObsidianMemoryError:
+            context = ""
+        if context:
+            blocks.append(context)
+    return "\n\n".join(blocks)
+
+
+async def deliberate_board(message: str, conversation_summary: str = "") -> dict[str, Any] | None:
+    """Un seul appel au cerveau: les 4 officiers repondent chacun dans leur section."""
+    charters = _officers_charters(message)
+    user_prompt = (
+        (f"{charters}\n\n" if charters else "")
+        + (f"Contexte recent de la conversation:\n{conversation_summary}\n\n" if conversation_summary else "")
+        + f"Demande de Victor:\n{message}\n\nRends le JSON du conseil."
+    )
+    try:
+        payload = await ask_ollama_json(BOARD_SYSTEM_PROMPT, user_prompt, temperature=0.1)
+    except OllamaClientError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 async def run_board_deliberation(
     message: str,
     conversation_summary: str = "",
     trusted_actions: bool = False,
 ) -> BoardDeliberation:
-    ceo = await deliberate_ceo(message, conversation_summary=conversation_summary)
+    payload = await deliberate_board(message, conversation_summary=conversation_summary)
+    if payload is None:
+        # Cerveau indisponible: pas de deliberation, la reponse normale continue.
+        # Les actions critiques restent protegees par la politique de securite d'Eva.
+        return BoardDeliberation(objective=message.strip()[:300])
+
+    ceo = ceo_from_payload(payload.get("ceo") or {}, message)
 
     base_trace: dict[str, Any] = {
         "title": "Conseil Eva (CEO / CTO / CFO)",
@@ -177,22 +277,15 @@ async def run_board_deliberation(
             trace=trace,
         )
 
-    cto = await deliberate_cto(ceo.objective, message) if ceo.needs_cto else None
-    cto_summary = ""
-    if cto:
-        cto_summary = cto.approach + (f" | etapes: {' | '.join(cto.steps)}" if cto.steps else "")
-    cfo = await deliberate_cfo(ceo.objective, message, cto_summary=cto_summary) if ceo.needs_cfo else None
+    cto = cto_from_payload(payload.get("cto") or {}) if ceo.needs_cto else None
+    cfo = cfo_from_payload(payload.get("cfo") or {}) if ceo.needs_cfo else None
 
     requires_confirmation = bool(cfo and (cfo.requires_confirmation or cfo.blocks))
 
     coo = None
     if ceo.needs_coo and not (cfo and cfo.blocks):
-        coo = await deliberate_coo(
-            ceo.objective,
-            message,
-            plan_summary=cto_summary,
-            cfo_clearance=not requires_confirmation,
-        )
+        # Securite: le COO n'execute jamais si le CFO n'a pas donne le feu vert.
+        coo = coo_from_payload(payload.get("coo") or {}, cfo_clearance=not requires_confirmation)
 
     stages = [_ceo_stage(ceo)]
     if cto:

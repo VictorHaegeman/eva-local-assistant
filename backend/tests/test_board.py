@@ -88,135 +88,100 @@ def test_cfo_fallback_requires_confirmation(monkeypatch) -> None:
 
 # --- Boardroom orchestration ------------------------------------------------
 
-def test_board_short_circuits_on_trivial(monkeypatch) -> None:
+
+def _board_payload(**sections):
+    return {
+        "ceo": sections.get("ceo", {}),
+        "cto": sections.get("cto", {}),
+        "cfo": sections.get("cfo", {}),
+        "coo": sections.get("coo", {}),
+    }
+
+
+def _run_board(monkeypatch, payload, message="fais quelque chose"):
+    calls = []
+
+    async def fake_json(system_prompt, user_prompt, **kwargs):
+        calls.append(system_prompt)
+        return payload
+
     monkeypatch.setattr(boardroom, "append_board_decision", lambda *a, **k: True)
-    monkeypatch.setattr(
-        boardroom,
-        "deliberate_ceo",
-        _async_return(
-            CeoBrief(
-                objective="dire bonjour",
-                complexity="trivial",
-                needs_cto=False,
-                needs_cfo=False,
-                direct_answer="Salut.",
-            )
-        ),
+    monkeypatch.setattr(boardroom, "build_board_officer_context", lambda *a, **k: "")
+    monkeypatch.setattr(boardroom, "ask_ollama_json", fake_json)
+    result = asyncio.run(boardroom.run_board_deliberation(message))
+    return result, calls
+
+
+def test_board_is_a_single_brain_call(monkeypatch) -> None:
+    payload = _board_payload(
+        ceo={"objective": "publier un post", "complexity": "complexe", "needs_cto": True, "needs_cfo": True, "needs_coo": True},
+        cto={"approach": "ouvrir LinkedIn", "steps": ["rediger", "ouvrir"], "feasible": True},
+        cfo={"verdict": "go", "risk_level": "faible", "requires_confirmation": False},
+        coo={"next_action": "rediger le brouillon", "execute_now": True, "owner": "linkedin_assistant"},
     )
-    result = asyncio.run(boardroom.run_board_deliberation("salut"))
+    result, calls = _run_board(monkeypatch, payload)
+    assert len(calls) == 1, "le board doit deliberer en UN appel (quota Groq)"
+    assert [stage["label"] for stage in result.trace["stages"]] == ["CEO", "CTO", "CFO", "COO"]
+    assert "COO / prochaine action: rediger le brouillon" in result.deliberation_context
+
+
+def test_board_short_circuits_on_trivial(monkeypatch) -> None:
+    payload = _board_payload(
+        ceo={"objective": "dire bonjour", "complexity": "trivial", "needs_cto": False, "direct_answer": "Salut."},
+    )
+    # direct_answer vit dans la section CEO.
+    payload["ceo"]["direct_answer"] = "Salut."
+    result, _ = _run_board(monkeypatch, payload, "salut")
     assert result.is_direct
     assert result.direct_answer == "Salut."
     assert [stage["label"] for stage in result.trace["stages"]] == ["CEO"]
 
 
-def test_board_runs_all_officers_and_flags_confirmation(monkeypatch) -> None:
-    monkeypatch.setattr(boardroom, "append_board_decision", lambda *a, **k: True)
-    monkeypatch.setattr(
-        boardroom,
-        "deliberate_ceo",
-        _async_return(
-            CeoBrief(
-                objective="publier un post",
-                complexity="complexe",
-                needs_cto=True,
-                needs_cfo=True,
-                direct_answer="",
-            )
-        ),
+def test_cfo_prudence_requires_confirmation_and_blocks_coo_execution(monkeypatch) -> None:
+    payload = _board_payload(
+        ceo={"objective": "publier", "complexity": "complexe", "needs_cto": True, "needs_cfo": True, "needs_coo": True},
+        cto={"approach": "linkedin", "feasible": True},
+        cfo={"verdict": "prudence", "risk_level": "moyen", "requires_confirmation": True, "reason": "publication externe"},
+        # Le modele dit execute_now=True, mais le CFO n'a pas donne le feu vert.
+        coo={"next_action": "publier", "execute_now": True},
     )
-    monkeypatch.setattr(
-        boardroom,
-        "deliberate_cto",
-        _async_return(CtoPlan(approach="ouvrir LinkedIn", steps=("rediger", "ouvrir"), feasible=True)),
+    result, _ = _run_board(monkeypatch, payload, "publie ce post sur LinkedIn")
+    assert result.requires_confirmation
+    assert "validation" in result.confirmation_note.lower()
+    coo_stage = [stage for stage in result.trace["stages"] if stage["label"] == "COO"][0]
+    assert coo_stage["status"] == "ready", "le COO ne doit pas executer sans feu vert du CFO"
+
+
+def test_cfo_block_skips_coo(monkeypatch) -> None:
+    payload = _board_payload(
+        ceo={"objective": "supprimer", "complexity": "standard", "needs_cto": True, "needs_cfo": True, "needs_coo": True},
+        cto={"approach": "lister puis supprimer", "feasible": True},
+        cfo={"verdict": "bloquer", "risk_level": "eleve", "requires_confirmation": True, "reason": "suppression"},
+        coo={"next_action": "supprimer", "execute_now": True},
     )
-    monkeypatch.setattr(
-        boardroom,
-        "deliberate_cfo",
-        _async_return(
-            CfoVerdict(
-                verdict="prudence",
-                risk_level="moyen",
-                requires_confirmation=True,
-                reason="publication externe",
-            )
-        ),
-    )
-    result = asyncio.run(boardroom.run_board_deliberation("publie ce post sur LinkedIn"))
+    result, _ = _run_board(monkeypatch, payload, "supprime tout le dossier")
+    assert result.requires_confirmation
+    assert "bloque" in result.confirmation_note
+    assert [stage["label"] for stage in result.trace["stages"]] == ["CEO", "CTO", "CFO"]
+
+
+def test_board_brain_failure_is_harmless(monkeypatch) -> None:
+    async def failing_json(*args, **kwargs):
+        raise OllamaClientError("quota")
+
+    monkeypatch.setattr(boardroom, "build_board_officer_context", lambda *a, **k: "")
+    monkeypatch.setattr(boardroom, "ask_ollama_json", failing_json)
+    result = asyncio.run(boardroom.run_board_deliberation("organise ma semaine"))
     assert not result.is_direct
-    assert result.requires_confirmation
-    assert "CFO" in result.confirmation_note or "validation" in result.confirmation_note.lower()
-    assert [stage["label"] for stage in result.trace["stages"]] == ["CEO", "CTO", "CFO"]
-    assert "Deliberation du board" in result.deliberation_context
+    assert result.deliberation_context == ""
+    assert result.confirmation_note == ""
 
 
-def test_board_runs_coo_and_gates_execution_on_cfo(monkeypatch) -> None:
-    from app.board.coo import CooPlan
-
-    monkeypatch.setattr(boardroom, "append_board_decision", lambda *a, **k: True)
-    monkeypatch.setattr(
-        boardroom,
-        "deliberate_ceo",
-        _async_return(
-            CeoBrief(
-                objective="ranger le bureau",
-                complexity="standard",
-                needs_cto=True,
-                needs_cfo=True,
-                direct_answer="",
-                needs_coo=True,
-            )
-        ),
-    )
-    monkeypatch.setattr(boardroom, "deliberate_cto", _async_return(CtoPlan(approach="lister puis trier", feasible=True)))
-    # CFO bloque -> le COO ne doit pas etre lance du tout.
-    monkeypatch.setattr(
-        boardroom,
-        "deliberate_cfo",
-        _async_return(CfoVerdict(verdict="bloquer", risk_level="eleve", requires_confirmation=True, reason="suppression")),
-    )
-
-    captured = {}
-
-    async def _fake_coo(objective, message, plan_summary="", cfo_clearance=True):
-        captured["called"] = True
-        return CooPlan(next_action="x", execute_now=cfo_clearance)
-
-    monkeypatch.setattr(boardroom, "deliberate_coo", _fake_coo)
-    result = asyncio.run(boardroom.run_board_deliberation("supprime tout le dossier"))
-    assert "called" not in captured  # CFO blocking skips the COO
-    assert result.requires_confirmation
-    assert [stage["label"] for stage in result.trace["stages"]] == ["CEO", "CTO", "CFO"]
-
-
-def test_board_coo_runs_when_cfo_allows(monkeypatch) -> None:
-    from app.board.coo import CooPlan
-
-    monkeypatch.setattr(boardroom, "append_board_decision", lambda *a, **k: True)
-    monkeypatch.setattr(
-        boardroom,
-        "deliberate_ceo",
-        _async_return(
-            CeoBrief(
-                objective="ouvrir une recherche",
-                complexity="standard",
-                needs_cto=True,
-                needs_cfo=True,
-                direct_answer="",
-                needs_coo=True,
-            )
-        ),
-    )
-    monkeypatch.setattr(boardroom, "deliberate_cto", _async_return(CtoPlan(approach="chercher", feasible=True)))
-    monkeypatch.setattr(boardroom, "deliberate_cfo", _async_return(CfoVerdict(verdict="go", risk_level="faible")))
-
-    async def _fake_coo(objective, message, plan_summary="", cfo_clearance=True):
-        return CooPlan(next_action="lancer la recherche web", execute_now=cfo_clearance, owner="web_search")
-
-    monkeypatch.setattr(boardroom, "deliberate_coo", _fake_coo)
-    result = asyncio.run(boardroom.run_board_deliberation("cherche le meilleur vol"))
-    labels = [stage["label"] for stage in result.trace["stages"]]
-    assert labels == ["CEO", "CTO", "CFO", "COO"]
-    assert "COO / prochaine action" in result.deliberation_context
+def test_board_only_for_real_tasks() -> None:
+    assert boardroom.should_convene_board("prepare un mail pour relancer le client")
+    assert boardroom.should_convene_board("Organise ma semaine")
+    assert not boardroom.should_convene_board("quel jour est on aujourd'hui")
+    assert not boardroom.should_convene_board("c'est quoi la descente de gradient ?")
 
 
 def test_board_enabled_resolution(monkeypatch) -> None:

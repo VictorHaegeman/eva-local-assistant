@@ -76,6 +76,13 @@ async def deliberate_ceo(message: str, conversation_summary: str = "") -> CeoBri
             rationale="CEO indisponible: delegation par defaut au CTO, CFO et COO.",
         )
 
+    return ceo_from_payload(payload, message)
+
+
+def ceo_from_payload(payload: dict, message: str) -> CeoBrief:
+    """Lit la section CEO d'une reponse JSON (appel dedie ou board en un appel)."""
+    if not isinstance(payload, dict):
+        payload = {}
     complexity = str(payload.get("complexity", "standard")).strip().lower()
     if complexity not in {"trivial", "standard", "complexe"}:
         complexity = "standard"

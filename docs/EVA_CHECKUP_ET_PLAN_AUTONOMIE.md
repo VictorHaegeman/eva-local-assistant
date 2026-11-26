@@ -413,3 +413,37 @@ Phase 2 (plus de pouvoir PC encadré) ou Phase 3 (relais cloud gratuit + télép
 ---
 
 *Document de cadrage + suivi d'implémentation, branche `claude/eva-autonomy-improvements`.*
+
+---
+
+## 8. Eva plus intelligente — LIVRÉ (novembre 2026)
+
+### Diagnostic (mesuré, pas supposé)
+- `/chat` plantait (HTTP 500 → « Failed to fetch ») : fusion `main` cassée (`full_messages` non défini).
+- Eva ne connaissait pas la date du jour.
+- Le vault Obsidian n'était pas lu : seulement 5 notes fixes générées par Eva.
+- Pour « quel jour est-on », le prompt faisait ~4 700 tokens, surtout du bruit
+  (skill projet, jargon de routage, fiche design déclenchée par « ui » dans « aujourd'hui »).
+- Free tier Groq `gpt-oss-120b` : 8 000 tokens/minute ; un message pouvait faire ~6 appels
+  sur ce même modèle → quota épuisé → bascule sur Ollama non lancé → mauvaise réponse.
+
+### Ce qui change
+- **Chaîne de secours** : modèle Groq principal → autres modèles Groq (quota séparé par
+  modèle) → autres fournisseurs gratuits si une clé existe (OpenRouter, Gemini) → Ollama.
+  Un modèle en 429 est mis en pause quelques secondes.
+- **Appels internes** (analyse, board) sur `openai/gpt-oss-20b` : le quota du 120b reste
+  pour la réponse finale.
+- **Recherche dans tout le vault** (`app/memory/vault_search.py`) : BM25 local sur toutes
+  les notes découpées par sections, + carte du vault. Index rafraîchi quand une note change.
+- **Date et heure de Paris** dans chaque prompt.
+- **Prompt système réécrit** : comment penser et bien répondre, règles d'honnêteté conservées.
+- **Budget de contexte** par fournisseur (`EVA_CONTEXT_MAX_CHARS`, auto = 16 000 car. sur Groq),
+  par priorité ; le jargon de routage n'est plus injecté (`EVA_DEBUG_ROUTING_CONTEXT=true` pour le revoir).
+- **Board en un seul appel** (CEO/CTO/CFO/COO dans un JSON), convoqué seulement pour les
+  vraies tâches. Garde-fous CFO/COO inchangés.
+
+### Mesures
+| Demande | Avant | Après |
+|---|---|---|
+| « quel jour est-on » | ~4 700 tokens dans l'appel final, sans date | 2 appels, ~2 100 tokens, avec la date |
+| Tâche avec board | jusqu'à ~6 appels, >8 000 tokens sur un seul modèle | 3 appels, ~2 700 tokens sur 2 quotas |

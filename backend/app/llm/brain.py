@@ -11,17 +11,30 @@ Fournisseurs supportés:
 
 EVA_BRAIN_PROVIDER = auto | groq | openrouter | gemini | ollama
 - auto: prend le premier fournisseur cloud dont la cle est definie, sinon Ollama local.
-- En mode auto, si le cloud echoue (reseau/cle/quota), Eva retombe sur Ollama.
+
+Chaine de secours (mode auto), du plus efficace au plus lent:
+1. modele principal du fournisseur (ex: Groq gpt-oss-120b);
+2. autres modeles du meme fournisseur: sur Groq chaque modele a SON PROPRE quota,
+   donc un 429 sur l'un laisse souvent les autres disponibles;
+3. autres fournisseurs cloud gratuits dont la cle est configuree (OpenRouter, Gemini);
+4. Ollama en local, en dernier recours.
+
+Un modele qui vient de renvoyer un 429 est mis en pause quelques secondes pour ne pas
+gaspiller d'appels pendant le meme message.
 
 Auto-reparation: si un modele est deprecie/introuvable (ex: Groq retire un modele),
 Eva tente automatiquement le suivant dans une liste de modeles connus, sans intervention.
 """
 
+import logging
+import time
 from typing import Any, Literal
 
 import httpx
 
 from app.config import settings
+
+logger = logging.getLogger("eva.brain")
 
 
 class BrainError(Exception):
@@ -30,6 +43,38 @@ class BrainError(Exception):
 
 class BrainModelError(BrainError):
     """Raised when a specific model is unavailable (deprecated / not found)."""
+
+
+class BrainRateLimitError(BrainError):
+    """Raised when a model hit its quota (429) or the request is too large for it (413)."""
+
+    def __init__(self, message: str, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+# (fournisseur, modele) -> timestamp jusqu'auquel on evite ce modele (quota atteint).
+_COOLDOWNS: dict[tuple[str, str], float] = {}
+DEFAULT_COOLDOWN_SECONDS = 20.0
+MAX_COOLDOWN_SECONDS = 120.0
+
+
+def _in_cooldown(provider: str, model: str) -> bool:
+    until = _COOLDOWNS.get((provider, model), 0.0)
+    return until > time.monotonic()
+
+
+def _set_cooldown(provider: str, model: str, retry_after: float) -> None:
+    delay = retry_after if retry_after > 0 else DEFAULT_COOLDOWN_SECONDS
+    _COOLDOWNS[(provider, model)] = time.monotonic() + min(delay, MAX_COOLDOWN_SECONDS)
+
+
+def _parse_retry_after(response: httpx.Response) -> float:
+    raw = response.headers.get("retry-after", "")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 Tier = Literal["chat", "reasoning"]
@@ -51,6 +96,9 @@ PROVIDER_FALLBACK_MODELS: dict[str, tuple[str, ...]] = {
     "gemini": ("gemini-2.5-flash", "gemini-3-flash"),
 }
 
+
+# Modele par defaut des appels internes (analyse, board): quota separe sur Groq.
+PROVIDER_REASONING_DEFAULTS: dict[str, str] = {"groq": "openai/gpt-oss-20b"}
 
 # Modeles retires: ignores meme s'ils sont forces dans .env (evite un echec garanti).
 DEPRECATED_MODELS: frozenset[str] = frozenset(
@@ -104,6 +152,8 @@ def model_for_tier(tier: Tier, provider: str) -> str:
     configured = str(getattr(settings, attr, "") or "").strip()
     if configured and configured not in DEPRECATED_MODELS:
         return configured
+    if tier == "reasoning" and provider in PROVIDER_REASONING_DEFAULTS:
+        return PROVIDER_REASONING_DEFAULTS[provider]
     fallbacks = PROVIDER_FALLBACK_MODELS.get(provider, ())
     return fallbacks[0] if fallbacks else ""
 
@@ -256,8 +306,12 @@ async def _openai_compatible_chat(
             raise BrainModelError(f"Modele '{model}' indisponible chez {provider}: {error_text}") from exc
         if status in {401, 403}:
             raise BrainError(f"Clé {provider} invalide ou refusée ({status}). Vérifie la clé.") from exc
-        if status == 429:
-            raise BrainError(f"Quota {provider} atteint pour le moment (429). Réessaie plus tard.") from exc
+        if status in {413, 429}:
+            # 429 = quota du modele atteint; 413 = requete trop grosse pour son quota/min.
+            raise BrainRateLimitError(
+                f"Quota {provider}/{model} atteint ({status}).",
+                retry_after=_parse_retry_after(exc.response),
+            ) from exc
         detail = f" Detail {provider}: {error_text}" if error_text else ""
         raise BrainError(f"Le cerveau {provider} a répondu avec une erreur HTTP {status}.{detail}") from exc
     except httpx.HTTPError as exc:
@@ -299,12 +353,23 @@ async def _cloud_chat(
     if not api_key.strip():
         raise BrainError(f"Clé {provider} absente.")
 
+    candidates = _candidate_models(provider, model)
+    # Les modeles en pause (quota recent) passent en dernier, sans etre exclus.
+    ready = [candidate for candidate in candidates if not _in_cooldown(provider, candidate)]
+    paused = [candidate for candidate in candidates if _in_cooldown(provider, candidate)]
+
     last_error: BrainError | None = None
-    for candidate in _candidate_models(provider, model):
+    for candidate in ready + paused:
         try:
             return await _openai_compatible_chat(
                 provider, base_url, api_key.strip(), candidate, messages, temperature, timeout_seconds, json_mode
             )
+        except BrainRateLimitError as exc:
+            # Quota de CE modele atteint: sur Groq les autres modeles ont leur propre quota.
+            _set_cooldown(provider, candidate, exc.retry_after)
+            logger.warning("Quota atteint sur %s/%s, essai du modele suivant.", provider, candidate)
+            last_error = exc
+            continue
         except BrainModelError as exc:
             # Modele deprecie/introuvable: on tente le suivant (auto-reparation).
             last_error = exc
@@ -338,32 +403,52 @@ async def brain_chat(
 ) -> str:
     """Envoie une conversation au moteur choisi et renvoie le contenu texte.
 
-    En mode `auto`, un échec cloud (réseau/clé/quota/modèle) bascule sur Ollama
-    pour qu'Eva continue de répondre hors-ligne.
+    En mode `auto`: fournisseur principal (tous ses modeles), puis les autres
+    fournisseurs cloud configures, puis Ollama en local en dernier recours.
     """
     provider = resolve_provider()
     raw_provider = (settings.eva_brain_provider or "auto").strip().lower()
 
     if provider in CLOUD_PROVIDERS:
-        try:
-            return await _cloud_chat(
-                provider,
-                messages,
-                model_for_tier(tier, provider),
-                temperature,
-                _cloud_timeout(provider, tier, timeout_seconds),
-                json_mode,
-            )
-        except BrainError:
-            if raw_provider == "auto":
-                return await _ollama_chat(
+        chain = [provider]
+        if raw_provider == "auto":
+            chain += [
+                other
+                for other in CLOUD_PROVIDERS
+                if other != provider and _provider_config(other)[0].strip()
+            ]
+
+        last_error: BrainError | None = None
+        for cloud in chain:
+            try:
+                return await _cloud_chat(
+                    cloud,
                     messages,
-                    model_for_tier(tier, "ollama"),
+                    model_for_tier(tier, cloud),
                     temperature,
-                    _ollama_timeout(tier, timeout_seconds),
+                    _cloud_timeout(cloud, tier, timeout_seconds),
                     json_mode,
                 )
-            raise
+            except BrainError as exc:
+                logger.warning("Cerveau %s indisponible (%s), secours suivant.", cloud, exc)
+                last_error = exc
+                continue
+
+        if raw_provider != "auto":
+            raise last_error or BrainError(f"Cerveau {provider} indisponible.")
+        try:
+            return await _ollama_chat(
+                messages,
+                model_for_tier(tier, "ollama"),
+                temperature,
+                _ollama_timeout(tier, timeout_seconds),
+                json_mode,
+            )
+        except BrainError as ollama_exc:
+            raise BrainError(
+                f"Tous les cerveaux sont indisponibles. Dernier cloud: {last_error}. "
+                f"Local: {ollama_exc}"
+            ) from ollama_exc
 
     return await _ollama_chat(
         messages,

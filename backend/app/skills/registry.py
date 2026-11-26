@@ -547,18 +547,22 @@ def _matches_skill(skill: SkillDescriptor, message: str) -> bool:
     return False
 
 
-def select_skills(message: str, limit: int = 4) -> list[SkillDescriptor]:
+def select_skills(message: str, limit: int = 4, include_fallback: bool = True) -> list[SkillDescriptor]:
     skills = all_skills()
     matched = [skill for skill in skills if skill.enabled and _matches_skill(skill, message)]
     if matched:
         return matched[:limit]
+    if not include_fallback:
+        return []
 
     fallback_keys = {"operator_planning", "decision_partner", "personal_memory", "safety_guard"}
     return [skill for skill in skills if skill.key in fallback_keys][:limit]
 
 
-def build_skills_prompt_context(message: str) -> str:
-    skills = select_skills(message)
+def build_skills_prompt_context(message: str, include_fallback: bool = True) -> str:
+    skills = select_skills(message, include_fallback=include_fallback)
+    if not skills:
+        return ""
     lines = [
         "Skills Eva disponibles pour orienter la reponse.",
         "Une skill est une consigne de comportement, pas une preuve qu'une action a ete executee.",

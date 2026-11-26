@@ -81,6 +81,12 @@ async def deliberate_coo(
             execute_now=False,
         )
 
+    return coo_from_payload(payload, cfo_clearance)
+
+
+def coo_from_payload(payload: dict, cfo_clearance: bool) -> CooPlan:
+    if not isinstance(payload, dict):
+        payload = {}
     return CooPlan(
         next_action=str(payload.get("next_action", "")).strip(),
         sequence=_as_str_tuple(payload.get("sequence")),

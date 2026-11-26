@@ -5,18 +5,15 @@ from typing import Any, Literal, TypedDict
 import httpx
 
 from app.agents.modes import get_mode_prompt
-from app.agents.roles import build_roles_prompt_context
 from app.config import settings
-from app.llm.brain import BrainError, brain_chat
-from app.memory.memory_store import (
-    MemoryStoreError,
-    build_memory_prompt_context,
-)
+from app.llm.brain import BrainError, brain_chat, resolve_provider
+from app.memory.memory_store import build_memory_prompt_context
 from app.memory.memory_router import build_relevant_memory_prompt_context
-from app.memory.obsidian_store import ObsidianMemoryError, build_obsidian_prompt_context
+from app.memory.obsidian_store import build_obsidian_prompt_context
 from app.memory.operating_rules_store import build_operating_rules_prompt_context
-from app.memory.profile_store import ProfileStoreError, build_profile_prompt_context
+from app.memory.profile_store import build_profile_prompt_context
 from app.prompts.system_prompt import EVA_SYSTEM_PROMPT
+from app.prompts.time_context import build_time_context
 from app.skills.registry import build_skills_prompt_context
 
 
@@ -74,33 +71,82 @@ def _looks_like_missing_model(error_text: str) -> bool:
     )
 
 
+CONTEXT_BUDGET_BY_PROVIDER = {
+    # Groq free tier: 8000 tokens/min PAR modele -> ~16k caracteres (~4k tokens) de
+    # contexte laisse de la place a la conversation et a la reponse.
+    "groq": 16_000,
+    "ollama": 12_000,
+    "openrouter": 32_000,
+    "gemini": 32_000,
+}
+
+
+def context_budget_chars() -> int:
+    configured = int(getattr(settings, "eva_context_max_chars", 0) or 0)
+    if configured > 0:
+        return configured
+    return CONTEXT_BUDGET_BY_PROVIDER.get(resolve_provider(), 16_000)
+
+
+def _safe_block(builder) -> str:
+    """Un bloc de contexte en erreur est ignore au lieu de faire echouer la reponse."""
+    try:
+        return (builder() or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def build_system_prompt(latest_user_message: str, extra_context: str | None = None, mode: str = "chat") -> str:
+    """Assemble le prompt systeme par priorite, dans un budget adapte au fournisseur.
+
+    Ordre: date > regles permanentes > identite Eva > mode > ce qui concerne CETTE
+    demande (outils, fichiers, web, board) > vault Obsidian > memoires pertinentes >
+    profil > skills correspondantes > memoires recentes.
+    """
+    budget = context_budget_chars()
+    mandatory = [
+        build_time_context(),
+        _safe_block(build_operating_rules_prompt_context),
+        EVA_SYSTEM_PROMPT,
+        _safe_block(lambda: get_mode_prompt(mode)),
+    ]
+    parts = [block for block in mandatory if block]
+
+    def used() -> int:
+        return sum(len(part) + 2 for part in parts)
+
+    def add(block: str, truncate_min: int = 0) -> None:
+        if not block:
+            return
+        remaining = budget - used()
+        if len(block) + 2 <= remaining:
+            parts.append(block)
+        elif truncate_min and remaining > truncate_min:
+            parts.append(block[: remaining - 40].rstrip() + "\n[... contexte tronque]")
+
+    if extra_context and extra_context.strip():
+        add("Contexte de cette demande (resultats d'outils, fichiers, web, board):\n" + extra_context.strip(), 800)
+
+    obsidian_budget = max(2500, min(9000, int(budget * 0.45)))
+    add(_safe_block(lambda: build_obsidian_prompt_context(latest_user_message, max_chars=obsidian_budget)), 1200)
+    add(_safe_block(lambda: build_relevant_memory_prompt_context(latest_user_message)))
+    add(_safe_block(build_profile_prompt_context))
+    add(_safe_block(lambda: build_skills_prompt_context(latest_user_message, include_fallback=False)))
+    add(_safe_block(build_memory_prompt_context), 600)
+
+    return "\n\n".join(parts)
+
+
 async def ask_ollama(
     messages: list[ChatMessage],
     extra_context: str | None = None,
     mode: str = "chat",
 ) -> str:
-    try:
-        latest_user_message = next(
-            (message["content"] for message in reversed(messages) if message["role"] == "user"),
-            "",
-        )
-        operating_rules = build_operating_rules_prompt_context()
-        rules_block = f"{operating_rules}\n\n" if operating_rules else ""
-        system_prompt = (
-            f"{rules_block}"
-            f"{EVA_SYSTEM_PROMPT}\n\n"
-            f"{get_mode_prompt(mode)}\n\n"
-            f"{build_profile_prompt_context()}\n\n"
-            f"{build_memory_prompt_context()}\n\n"
-            f"{build_relevant_memory_prompt_context(latest_user_message)}\n\n"
-            f"{build_obsidian_prompt_context(latest_user_message)}\n\n"
-            f"{build_skills_prompt_context(latest_user_message)}\n\n"
-            f"{build_roles_prompt_context(latest_user_message, mode)}"
-        )
-        if extra_context:
-            system_prompt = f"{system_prompt}\n\nContexte supplementaire:\n{extra_context}"
-    except (ProfileStoreError, MemoryStoreError, ObsidianMemoryError) as exc:
-        raise OllamaClientError(str(exc)) from exc
+    latest_user_message = next(
+        (message["content"] for message in reversed(messages) if message["role"] == "user"),
+        "",
+    )
+    system_prompt = build_system_prompt(latest_user_message, extra_context=extra_context, mode=mode)
 
     # Un seul cerveau: brain_chat choisit Groq/OpenRouter/Gemini/Ollama et change
     # tout seul de modele si l'un est retire (auto-reparation).

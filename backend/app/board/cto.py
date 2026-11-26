@@ -69,6 +69,12 @@ async def deliberate_cto(objective: str, message: str) -> CtoPlan:
             technical_risk="moyen",
         )
 
+    return cto_from_payload(payload)
+
+
+def cto_from_payload(payload: dict) -> CtoPlan:
+    if not isinstance(payload, dict):
+        payload = {}
     risk = str(payload.get("technical_risk", "faible")).strip().lower()
     if risk not in {"faible", "moyen", "eleve"}:
         risk = "faible"

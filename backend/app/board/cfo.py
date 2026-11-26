@@ -69,6 +69,12 @@ async def deliberate_cfo(objective: str, message: str, cto_summary: str = "") ->
             reason="CFO indisponible: validation humaine recommandee par prudence.",
         )
 
+    return cfo_from_payload(payload)
+
+
+def cfo_from_payload(payload: dict) -> CfoVerdict:
+    if not isinstance(payload, dict):
+        payload = {}
     verdict = str(payload.get("verdict", "go")).strip().lower()
     if verdict not in {"go", "prudence", "bloquer"}:
         verdict = "prudence"

@@ -59,10 +59,9 @@ class Settings:
     # llama-3.3-70b-versatile a ete deprecie sur le free tier Groq (17 juin 2026).
     # Defaut actuel: openai/gpt-oss-120b (fort en raisonnement agentique, JSON mode supporte).
     groq_model: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-    groq_reasoning_model: str = os.getenv(
-        "GROQ_REASONING_MODEL",
-        os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
-    )
+    # Appels internes (analyse, board) sur un autre modele: sur Groq chaque modele a
+    # son propre quota/minute, ce qui garde le quota du 120b pour la reponse finale.
+    groq_reasoning_model: str = os.getenv("GROQ_REASONING_MODEL", "openai/gpt-oss-20b")
     groq_timeout_seconds: float = _env_float("GROQ_TIMEOUT_SECONDS", 45.0)
     # OpenRouter: une seule cle, beaucoup de modeles gratuits (peu de depreciation).
     openrouter_api_key: str = os.getenv("OPENROUTER_API_KEY", "")
@@ -79,6 +78,11 @@ class Settings:
     gemini_model: str = os.getenv("GEMINI_MODEL", "")
     gemini_reasoning_model: str = os.getenv("GEMINI_REASONING_MODEL", "")
     gemini_timeout_seconds: float = _env_float("GEMINI_TIMEOUT_SECONDS", 45.0)
+    # Taille max du contexte systeme envoye au modele (caracteres). 0 = auto selon le
+    # fournisseur: Groq free tier = 8000 tokens/min par modele, donc contexte compact.
+    eva_context_max_chars: int = _env_int("EVA_CONTEXT_MAX_CHARS", 0)
+    # Reinjecte le jargon interne de routage dans le prompt (debug uniquement).
+    eva_debug_routing_context: bool = _env_bool("EVA_DEBUG_ROUTING_CONTEXT", False)
     # Board CEO/CTO/CFO: auto (actif si cerveau cloud) | true | false.
     eva_board_enabled: str = os.getenv("EVA_BOARD_ENABLED", "auto")
     cors_origins: str = os.getenv("CORS_ORIGINS", "*")
