@@ -83,3 +83,6 @@ docs/*.pdf
 Thumbs.db
 .idea/
 .vscode/
+
+# Donnees d execution d Eva (modifiees en continu)
+backend/data/role_stats.json
