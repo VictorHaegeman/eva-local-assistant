@@ -36,12 +36,13 @@ start "Eva Backend" cmd /k "cd /d ""%PROJECT_DIR%backend"" && ""%BACKEND_PY%"" -
 
 start "Eva Frontend" cmd /k "cd /d ""%PROJECT_DIR%frontend"" && npm run dev -- --host 0.0.0.0"
 
-echo Waiting for Eva to start...
-for /l %%I in (1,1,12) do (
-  powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:5173 -TimeoutSec 1 > $null; exit 0 } catch { exit 1 }" >nul 2>&1
+echo Waiting for Eva to start (interface + backend)...
+for /l %%I in (1,1,30) do (
+  powershell -NoProfile -Command "try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:5173 -TimeoutSec 1 > $null; Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8000/health -TimeoutSec 1 > $null; exit 0 } catch { exit 1 }" >nul 2>&1
   if not errorlevel 1 goto open_browser
   ping -n 2 127.0.0.1 >nul
 )
+echo [Eva] Le backend ne repond pas encore. Regarde la fenetre "Eva Backend" pour l'erreur.
 
 :open_browser
 if exist "%PROJECT_DIR%open-eva-window.ps1" (

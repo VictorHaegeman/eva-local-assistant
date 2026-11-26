@@ -214,6 +214,36 @@ export default function App() {
     model: "",
   });
 
+  // Reconnexion automatique: si le backend n'etait pas encore pret au chargement
+  // (il demarre souvent apres l'interface), on reverifie toutes les 3 s, puis on
+  // recharge les modes et le diagnostic des qu'il repond.
+  useEffect(() => {
+    if (backendStatus.state === "ready") return undefined;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      getHealth()
+        .then((health) => {
+          if (cancelled) return;
+          setBackendStatus({ state: "ready", model: health.model });
+          getModes()
+            .then((availableModes) => {
+              if (!cancelled) setModes(availableModes);
+            })
+            .catch(() => {});
+          getDoctor()
+            .then((diagnostic) => {
+              if (!cancelled) setDoctor(diagnostic);
+            })
+            .catch(() => {});
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [backendStatus.state]);
+
   useEffect(() => {
     let cancelled = false;
 
