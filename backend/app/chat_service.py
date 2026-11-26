@@ -108,6 +108,7 @@ from app.project_factory.automation import (
     project_factory_auto_status,
 )
 from app.project_factory.planner import ProjectFactoryError, create_project_factory_actions
+from app.cards.card_builder import build_cards
 from app.screen.screen_reader import ScreenReaderError, analyze_screen
 from app.screen.visual_action import (
     VisualActionError,
@@ -1193,18 +1194,20 @@ async def process_chat_messages(
     except OllamaClientError as exc:
         raise ChatServiceError(str(exc)) from exc
 
-    if board_deliberation and board_deliberation.confirmation_note:
-        answer = f"{board_deliberation.confirmation_note}\n\n{answer}"
-
-    cognitive_trace = build_reasoning_trace(understanding) if settings.eva_reasoning_force_structured_trace else None
-    if board_deliberation and board_deliberation.trace:
-        cognitive_trace = board_deliberation.trace
+    route_name = str(understanding.action_plan.route)
+    try:
+        cards = build_cards(answer, route_name)
+    except Exception:
+        cards = []
 
     return {
         "message": {
             "role": "assistant",
             "content": answer,
-            "cognitive_trace": cognitive_trace,
+            "cards": cards or None,
+            "cognitive_trace": build_reasoning_trace(understanding)
+            if settings.eva_reasoning_force_structured_trace
+            else None,
         },
         "saved_memory": saved_memory,
         "pending_action": None,
